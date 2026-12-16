@@ -1,0 +1,111 @@
+<Window x:Class="VPNWarden.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="VPNWarden" Width="440" Height="720" MinWidth="380" MinHeight="420"
+        WindowStartupLocation="CenterScreen">
+    <Window.Resources>
+        <Style x:Key="Card" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Padding" Value="16,14" />
+            <Setter Property="Margin" Value="0,0,0,10" />
+        </Style>
+        <Style x:Key="Label" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="FontSize" Value="14" />
+        </Style>
+        <Style x:Key="Note" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+    </Window.Resources>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="20,16,20,12">
+
+            <StackPanel Margin="0,10,0,20" AutomationProperties.LiveSetting="Polite">
+                <Viewbox Height="76" HorizontalAlignment="Center">
+                    <Canvas Width="32" Height="32">
+                        <Path x:Name="Shield" Data="M16,1 L29,6 L29,15 C29,23 23,28.5 16,31 C9,28.5 3,23 3,15 L3,6 Z" />
+                        <Path x:Name="Mark" Stroke="White" StrokeThickness="2.6" StrokeStartLineCap="Round"
+                              StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                    </Canvas>
+                </Viewbox>
+                <TextBlock x:Name="Headline" FontSize="24" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,12,0,2" />
+                <TextBlock x:Name="Detail" Style="{StaticResource Note}" FontSize="14" TextAlignment="Center" MaxWidth="340" />
+                <TextBlock x:Name="Traffic" Style="{StaticResource Note}" TextAlignment="Center" Margin="0,6,0,0" />
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,14,0,0">
+                    <Button x:Name="TrustButton" Click="Trust_Click" Margin="0,0,8,0" />
+                    <Button x:Name="PauseButton" Content="Pause 15 min" Click="Pause_Click" />
+                </StackPanel>
+                <TextBlock x:Name="ErrorText" Foreground="{DynamicResource SystemFillColorCriticalBrush}" TextWrapping="Wrap"
+                           TextAlignment="Center" Margin="0,10,0,0" Visibility="Collapsed" />
+            </StackPanel>
+
+            <StackPanel x:Name="Controls">
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource Label}" Text="When to use the VPN" Margin="0,0,0,6" />
+                        <RadioButton x:Name="ModeAuto" Content="Everywhere except trusted networks" Tag="Auto" GroupName="Mode" Checked="Mode_Checked" />
+                        <RadioButton x:Name="ModeAlways" Content="Always, even at home" Tag="AlwaysOn" GroupName="Mode" Checked="Mode_Checked" />
+                        <RadioButton x:Name="ModeOff" Content="Never" Tag="Off" GroupName="Mode" Checked="Mode_Checked" />
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <CheckBox x:Name="KillSwitch" Content="Kill switch" FontWeight="SemiBold" FontSize="14" Checked="KillSwitch_Changed" Unchecked="KillSwitch_Changed" />
+                        <TextBlock Style="{StaticResource Note}" Margin="0,4,0,0"
+                                   Text="Blocks the internet when the VPN should be on but isn't. Pause VPNWarden to get through Wi-Fi sign-in pages." />
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource Label}" Text="Trusted networks" />
+                        <TextBlock x:Name="NoTrusted" Style="{StaticResource Note}" Margin="0,4,0,0"
+                                   Text="None yet. Connect to your home network and choose Trust above." />
+                        <ItemsControl x:Name="TrustedList">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <DockPanel Margin="0,8,0,0">
+                                        <Button DockPanel.Dock="Right" Content="Remove" Click="Untrust_Click"
+                                                AutomationProperties.Name="{Binding Name, StringFormat=Remove {0}}" />
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Style="{StaticResource Note}" Text="{Binding GatewayMac, StringFormat=Router {0}}" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </Border>
+
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource Label}" Text="WireGuard tunnel" Margin="0,0,0,8" />
+                        <ComboBox x:Name="Tunnels" HorizontalAlignment="Stretch" SelectionChanged="Tunnel_Changed"
+                                  AutomationProperties.Name="WireGuard tunnel" />
+                    </StackPanel>
+                </Border>
+
+                <Expander Header="Recent activity" Margin="0,0,0,10">
+                    <ItemsControl x:Name="Activity" Margin="4,4,4,8">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Style="{StaticResource Note}" Text="{Binding}" Margin="0,3" />
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </Expander>
+            </StackPanel>
+
+            <TextBlock Style="{StaticResource Note}" TextAlignment="Center"
+                       Text="You can close this window. Protection keeps running." />
+        </StackPanel>
+    </ScrollViewer>
+</Window>
