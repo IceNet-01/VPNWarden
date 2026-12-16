@@ -55,6 +55,39 @@ var tests = new (string Name, Action Body)[]
     }),
     ("sign-in wait gives up and retries", () => { var r = new Rig(trustHome, portal); r.Tick(); r.Silent(5, 25); r.Advance(130); r.Tick(); Is(r.Ups, 2); }),
     ("kill switch never waits with the tunnel down", () => { var r = new Rig(trustHome with { KillSwitch = true }, portal); r.Tick(); r.Silent(5, 25); r.Advance(6); r.Tick(); Is(r.Ups, 2); Is(r.Armed, true); }),
+    ("no WireGuard is its own state and never blocks", () => { var r = new Rig(trustHome with { KillSwitch = true }, cafe) { Names = [], Version = null }; r.Tick(); Is(r.Phase, Phase.NoWireGuard); Is(r.Armed, false); }),
+    ("a new tunnel is used straight away", () =>
+    {
+        var r = new Rig(new Settings(), cafe) { Names = [] }; r.Tick(); Is(r.Phase, Phase.NoTunnel);
+        r.Engine.AddTunnel("home", Config(), false); r.Connect(); Is(r.Phase, Phase.Protected); Is(r.Saved.TunnelName, "home");
+    }),
+    ("adding never replaces without asking", () => { var r = new Rig(trustHome, cafe); Throws(() => r.Engine.AddTunnel("WG", Config(), false)); Is(r.Added, null); r.Engine.AddTunnel("wg", Config(), true); Is(r.Added is null, false); }),
+    ("replacing the tunnel in use restarts it", () => { var r = new Rig(trustHome, cafe); r.Connect(); r.Engine.AddTunnel("wg", Config(), true); Is(r.State, TunnelState.Down); r.Connect(); Is(r.Phase, Phase.Protected); Is(r.Ups, 2); }),
+    ("adding needs WireGuard", () => { var r = new Rig(trustHome, cafe) { Version = null }; Throws(() => r.Engine.AddTunnel("x", Config(), false)); }),
+    ("removing turns the tunnel off first", () => { var r = new Rig(trustHome, cafe); r.Connect(); r.Engine.RemoveTunnel("wg"); Is(r.State, TunnelState.Down); Is(r.Saved.TunnelName, null); r.Tick(); Is(r.Phase, Phase.NoTunnel); }),
+    ("a WireGuard install reports how it ended", () =>
+    {
+        var r = new Rig(trustHome, cafe); r.Engine.InstallWireGuard();
+        SpinWait.SpinUntil(() => r.Engine.Status.SetupProgress is null, 5000);
+        Is(r.Engine.Status.SetupResult, "installed"); Is(r.Engine.Status.SetupFailed, false);
+        r.SetupError = "no internet"; r.Engine.InstallWireGuard();
+        SpinWait.SpinUntil(() => r.Engine.Status.SetupProgress is null, 5000);
+        Is(r.Engine.Status.SetupFailed, true); Is(r.Engine.Status.SetupResult!.Contains("no internet"), true);
+    }),
+    ("a normal config is kept as it is", () => { Is(TunnelConfig.Clean("\uFEFF" + Config(), out var skipped), Config().ReplaceLineEndings("\r\n")); Is(skipped, false); }),
+    ("commands are left out of configs", () => { var c = TunnelConfig.Clean(Config("postup = calc.exe\nPreDown=x"), out var skipped); Is(skipped, true); Is(c.Contains("calc") || c.Contains("PreDown"), false); }),
+    ("broken configs are refused", () =>
+    {
+        foreach (var bad in new[] { "", "hello", "[Other]\nA = b", Config().Replace("PrivateKey", "Private"), Config().Replace("Endpoint", "End"),
+                     Config().Replace("PublicKey = B", "PublicKey = "), Config()[..Config().IndexOf("[Peer]")], new string('#', 70000) })
+            Throws(() => TunnelConfig.Clean(bad, out _));
+    }),
+    ("tunnel names follow WireGuard's rules", () =>
+    {
+        foreach (var bad in new[] { "", "a b", "a/b", "..\\x", "con", "NUL.x", ".a", "a.", "a$b", "a\n", new string('a', 33) }) Is(TunnelConfig.IsValidName(bad), false);
+        Is(TunnelConfig.IsValidName("wg-home_1"), true);
+        Is(TunnelConfig.SuggestName(@"C:\x\My VPN (laptop).conf"), "My-VPN-laptop"); Is(TunnelConfig.SuggestName("con.conf"), "VPN");
+    }),
     ("failed start backs off", () =>
     {
         var r = new Rig(trustHome, cafe) { OnUp = () => throw new Exception("boom") };
@@ -75,6 +108,19 @@ foreach (var (name, body) in tests)
 Console.WriteLine($"{tests.Length - failed}/{tests.Length} passed");
 return failed;
 
+// Made-up keys.
+static string Config(string extra = "MTU = 1420") => $"""
+    # example
+    [Interface]
+    PrivateKey = {new string('A', 43)}=
+    Address = 10.0.0.2/32
+    {extra}
+
+    [Peer]
+    PublicKey = {new string('B', 42)}A=
+    AllowedIPs = 0.0.0.0/0
+    Endpoint = vpn.example.com:51820
+    """;
 static void Is<T>(T actual, T expected)
 {
     if (!EqualityComparer<T>.Default.Equals(actual, expected)) throw new Exception($"expected {expected}, got {actual}");
@@ -85,7 +131,7 @@ static void Throws(Action a)
     throw new Exception("expected an error");
 }
 
-sealed class Rig : TimeProvider, ITunnelController, INetworkProbe, IKillSwitch, ISettingsStore
+sealed class Rig : TimeProvider, ITunnelController, IWireGuardSetup, INetworkProbe, IKillSwitch, ISettingsStore
 {
     private DateTimeOffset _now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private TunnelStats _stats;
@@ -93,7 +139,7 @@ sealed class Rig : TimeProvider, ITunnelController, INetworkProbe, IKillSwitch, 
     public Rig(Settings s, params NetworkInfo[] nets)
     {
         Saved = s; Nets = nets;
-        Engine = new Engine(this, this, this, this, this, _ => { });
+        Engine = new Engine(this, this, this, this, this, this, _ => { });
     }
 
     public Engine Engine { get; }
@@ -116,9 +162,20 @@ sealed class Rig : TimeProvider, ITunnelController, INetworkProbe, IKillSwitch, 
     }
 
     public override DateTimeOffset GetUtcNow() => _now;
-    public string[] Names { get; init; } = ["wg"];
+    public string[] Names { get; set; } = ["wg"];
+    public string? Version { get; init; } = "1.0";
+    public string? InstalledVersion => Version;
+    public string? SetupError { get; set; }
+    public string? Added { get; private set; }
+    public void Add(string name, string config) { Added = config; Names = [name, .. Names.Where(n => n != name)]; }
+    public void Remove(string name) => Names = [.. Names.Where(n => n != name)];
+    public string Install(Action<string> progress, Action<Action> exclusive)
+    {
+        exclusive(() => progress("installing"));
+        return SetupError is null ? "installed" : throw new Exception(SetupError);
+    }
     public IReadOnlyList<string> List() => Names;
-    public TunnelState GetState(string name) => name == Names[0] ? State : TunnelState.Down;
+    public TunnelState GetState(string name) => name == Names.FirstOrDefault() ? State : TunnelState.Down;
     public TunnelStats GetStats(string name) => _stats;
     public void Up(string name) { Ups++; OnUp?.Invoke(); _stats = default; State = TunnelState.Up; }
     public void Down(string name) => State = TunnelState.Down;

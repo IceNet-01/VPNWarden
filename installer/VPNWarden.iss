@@ -24,6 +24,9 @@ CloseApplications=no
 OutputDir=..\publish
 OutputBaseFilename={#Name}-{#Version}-setup
 
+[Tasks]
+Name: wireguard; Description: "Download and install WireGuard from wireguard.com (needed to connect)"; Check: NeedsWireGuard
+
 [InstallDelete]
 ; Files from an older version that this one no longer has.
 Type: files; Name: "{app}\*.dll"
@@ -61,11 +64,9 @@ begin
   Sleep(1000);
 end;
 
-function InitializeSetup: Boolean;
+function NeedsWireGuard: Boolean;
 begin
-  Result := FileExists(ExpandConstant('{commonpf64}\WireGuard\wireguard.exe')) or
-    (SuppressibleMsgBox('VPNWarden needs WireGuard for Windows, which isn''t installed.' + #13#10#13#10 +
-      'You can get it from www.wireguard.com/install. Install VPNWarden anyway?', mbConfirmation, MB_YESNO, IDNO) = IDYES);
+  Result := not FileExists(ExpandConstant('{commonpf64}\WireGuard\wireguard.exe'));
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -79,6 +80,13 @@ var
   Code: Integer;
 begin
   if CurStep <> ssPostInstall then Exit;
+  if WizardIsTaskSelected('wireguard') then
+  begin
+    WizardForm.StatusLabel.Caption := 'Downloading and installing WireGuard...';
+    if not Exec(ExpandConstant('{app}\VPNWarden.Service.exe'), '--install-wireguard', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+      SuppressibleMsgBox('WireGuard couldn''t be downloaded or installed. VPNWarden will offer to try again when you open it.', mbInformation, MB_OK, IDOK);
+    WizardForm.StatusLabel.Caption := 'Starting VPNWarden...';
+  end;
   if not ServiceExists then
   begin
     // The inner quotes stay part of the service's path, so Windows can't run something else along the way.

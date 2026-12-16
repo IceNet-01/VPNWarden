@@ -33,7 +33,10 @@ public sealed record StatusView(Tone Tone, string Headline, string Detail)
             Phase.Paused => new(Tone.Idle, "Paused", s.PausedUntil is { } t ? $"VPN is off until {t.ToLocalTime():t}." : "VPN is off."),
             Phase.Off => new(Tone.Idle, "Turned off", "VPN is off on every network."),
             Phase.Offline => new(Tone.Idle, "No network", "Waiting for a connection."),
-            Phase.NoTunnel => new(Tone.Bad, "Choose a tunnel", s.Tunnels.Count == 0 ? "Add a tunnel in the WireGuard app first." : "Pick which WireGuard tunnel to use below."),
+            Phase.NoWireGuard or Phase.NoTunnel when s.SetupProgress is { } p => new(Tone.Busy, "Setting up", $"{p}."),
+            Phase.NoWireGuard => new(Tone.Bad, "Let's set up your VPN", "Choose your VPN's config file (.conf), or drop it here. VPNWarden gets WireGuard from wireguard.com and does the rest."),
+            Phase.NoTunnel when s.Tunnels.Count == 0 => new(Tone.Bad, "Add your VPN", "Choose your VPN's config file (.conf), or drop it here."),
+            Phase.NoTunnel => new(Tone.Bad, "Choose a VPN", "Pick which one to use below."),
             _ => new(Tone.Bad, "Something went wrong", s.Detail)
         };
         return s.Detail.Length > 0 && s.Phase != Phase.Error ? view with { Tone = Tone.Bad, Detail = s.Detail } : view;

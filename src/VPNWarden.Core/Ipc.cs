@@ -1,11 +1,17 @@
 using System.IO.Pipes;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace VPNWarden.Core;
 
-public enum Command { Status, SetMode, SetKillSwitch, SetTunnel, Trust, Untrust, Pause, Resume }
+public enum Command
+{
+    Status, SetMode, SetKillSwitch, SetTunnel, Trust, Untrust, Pause, Resume,
+    // These need an administrator: they decide what software is installed and where traffic goes.
+    InstallWireGuard, AddTunnel, RemoveTunnel
+}
 
 public sealed record Request(Command Command)
 {
@@ -14,13 +20,20 @@ public sealed record Request(Command Command)
     public string? Text { get; init; }
     public TrustedNetwork? Network { get; init; }
     public int Minutes { get; init; }
+    public string? Config { get; init; }
 }
 
 public sealed record Response(Status? Status, string? Error);
 
 public static class Ipc
 {
-    public const string PipeName = "VPNWarden.Control";
+    /// <summary>Differs in development builds, so they never talk to the installed copy.</summary>
+#if DEBUG
+    public const string Id = "VPNWarden.Debug";
+#else
+    public const string Id = "VPNWarden";
+#endif
+    public const string PipeName = Id + ".Control";
     public const int MaxMessage = 256 * 1024;
 
     public static readonly JsonSerializerOptions Json = new()
@@ -48,10 +61,11 @@ public static class Ipc
         return JsonSerializer.Deserialize<T>(body, Json) ?? throw new InvalidDataException("Empty message.");
     }
 
-    public static async Task<Status> SendAsync(Request request)
+    public static async Task<Status> SendAsync(Request request, int timeoutSeconds = 5)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+        await using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Identification); // lets the service see who is asking, but not act as them
         await pipe.ConnectAsync(1000, timeout.Token);
         await WriteAsync(pipe, request, timeout.Token);
         var response = await ReadAsync<Response>(pipe, timeout.Token);

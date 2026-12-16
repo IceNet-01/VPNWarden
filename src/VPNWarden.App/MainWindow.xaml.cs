@@ -1,6 +1,8 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using Microsoft.Win32;
 using VPNWarden.Core;
 
 namespace VPNWarden.App;
@@ -15,7 +17,7 @@ public partial class MainWindow : Window
     private readonly App _app;
     private bool _updating;
     private NetworkInfo? _trustable;
-    private bool _paused;
+    private bool _paused, _adminTaskOpen;
 
     public MainWindow(App app)
     {
@@ -38,18 +40,27 @@ public partial class MainWindow : Window
             Traffic.Visibility = s?.Phase == Phase.Protected ? Visibility.Visible : Visibility.Collapsed;
             if (s is null)
             {
-                TrustButton.Visibility = PauseButton.Visibility = Visibility.Collapsed;
+                SetupButton.Visibility = TrustButton.Visibility = PauseButton.Visibility = Visibility.Collapsed;
                 return;
             }
             Traffic.Text = $"{Size(s.BytesReceived)} received, {Size(s.BytesSent)} sent";
 
-            _trustable = s.Networks.FirstOrDefault(n => n.GatewayMac.Length > 0 && !s.Settings.Trusts(n));
+            var needsTunnel = s.Phase is Phase.NoWireGuard or Phase.NoTunnel && s.Tunnels.Count == 0;
+            var canChange = !_adminTaskOpen && s.SetupProgress is null;
+            SetupButton.Visibility = needsTunnel ? Visibility.Visible : Visibility.Collapsed;
+            SetupButton.IsEnabled = AddTunnelButton.IsEnabled = WireGuardButton.IsEnabled = canChange;
+            RemoveTunnelButton.IsEnabled = canChange && s.Settings.TunnelName is { } name && s.Tunnels.Contains(name);
+            WireGuardButton.Content = s.WireGuardVersion is null ? "Install" : "Check for update";
+            WireGuardText.Text = s.SetupProgress is { } progress ? $"{progress}..." :
+                s.SetupResult ?? (s.WireGuardVersion is { } version ? $"WireGuard {version}" : "WireGuard isn't installed");
+
+            _trustable = needsTunnel ? null : s.Networks.FirstOrDefault(n => n.GatewayMac.Length > 0 && !s.Settings.Trusts(n));
             TrustButton.Visibility = _trustable is null ? Visibility.Collapsed : Visibility.Visible;
             if (_trustable is not null) TrustButton.Content = $"Trust {NetworkName.Normalize(_trustable.Name)}";
 
             _paused = s.Phase == Phase.Paused;
             PauseButton.Content = _paused ? "Resume now" : "Pause 15 min";
-            PauseButton.Visibility = s.Phase is Phase.Off or Phase.Trusted ? Visibility.Collapsed : Visibility.Visible;
+            PauseButton.Visibility = s.Phase is Phase.Off or Phase.Trusted or Phase.NoWireGuard or Phase.NoTunnel ? Visibility.Collapsed : Visibility.Visible;
 
             ModeAuto.IsChecked = s.Settings.Mode == GuardMode.Auto;
             ModeAlways.IsChecked = s.Settings.Mode == GuardMode.AlwaysOn;
@@ -68,11 +79,16 @@ public partial class MainWindow : Window
         finally { _updating = false; }
     }
 
+    private void ShowError(string? error)
+    {
+        ErrorText.Text = error ?? "";
+        ErrorText.Visibility = error is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
     private async void Send(Request request)
     {
         var error = await _app.SendAsync(request);
-        ErrorText.Text = error ?? "";
-        ErrorText.Visibility = error is null ? Visibility.Collapsed : Visibility.Visible;
+        ShowError(error);
         // Put the controls back to what the service actually has.
         if (error is not null) Show(_app.Status);
     }
@@ -102,6 +118,69 @@ public partial class MainWindow : Window
     private void Tunnel_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (!_updating && Tunnels.SelectedItem is string name) Send(new(Command.SetTunnel) { Text = name });
+    }
+
+    private void AddTunnel_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog { Title = "Choose your WireGuard config", Filter = "WireGuard config (*.conf)|*.conf" };
+        if (dialog.ShowDialog(this) == true) AddTunnel(dialog.FileName);
+    }
+
+    private static string? DroppedConfig(DragEventArgs e) =>
+        e.Data.GetData(DataFormats.FileDrop) is string[] { Length: 1 } files &&
+        Path.GetExtension(files[0]).Equals(".conf", StringComparison.OrdinalIgnoreCase) ? files[0] : null;
+
+    private void Window_DragOver(object sender, DragEventArgs e)
+    {
+        e.Effects = DroppedConfig(e) is null || !AddTunnelButton.IsEnabled ? DragDropEffects.None : DragDropEffects.Copy;
+        e.Handled = true;
+    }
+
+    private void Window_Drop(object sender, DragEventArgs e)
+    {
+        // Answer the drag first, so the program it came from isn't stuck while a question is open.
+        if (DroppedConfig(e) is { } file && AddTunnelButton.IsEnabled) Dispatcher.BeginInvoke(() => AddTunnel(file));
+    }
+
+    private void AddTunnel(string file)
+    {
+        var name = TunnelConfig.SuggestName(file);
+        try
+        {
+            // Find mistakes before asking for approval.
+            if (new FileInfo(file).Length > TunnelConfig.MaxLength) throw new InvalidDataException("That file is too big to be a WireGuard config.");
+            TunnelConfig.Clean(File.ReadAllText(file), out _);
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            ShowError(e.Message);
+            return;
+        }
+        if (_app.Status?.Tunnels.Contains(name, StringComparer.OrdinalIgnoreCase) == true &&
+            !Confirm($"Replace {name} with this config?\n\nThe old one can't be brought back unless you have a copy of its file.")) return;
+        RunAdminTask(() => AdminTask.AddAsync(file, name));
+    }
+
+    private void RemoveTunnel_Click(object sender, RoutedEventArgs e)
+    {
+        if (Tunnels.SelectedItem is string name &&
+            Confirm($"Remove {name} from this PC?\n\nYou can't bring it back unless you have a copy of its config file."))
+            RunAdminTask(() => AdminTask.RemoveAsync(name));
+    }
+
+    private void WireGuard_Click(object sender, RoutedEventArgs e) => RunAdminTask(AdminTask.InstallAsync);
+
+    private bool Confirm(string question) =>
+        MessageBox.Show(this, question, "VPNWarden", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) == MessageBoxResult.OK;
+
+    private async void RunAdminTask(Func<Task> task)
+    {
+        ShowError(null);
+        _adminTaskOpen = true;
+        Show(_app.Status);
+        try { await task(); }
+        finally { _adminTaskOpen = false; }
+        Send(new(Command.Status));
     }
 
     private static string Size(long bytes) => bytes switch

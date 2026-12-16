@@ -47,6 +47,8 @@ internal sealed class SettingsStore(string folder) : ISettingsStore
         Allow(WellKnownSidType.LocalSystemSid, FileSystemRights.FullControl);
         Allow(WellKnownSidType.BuiltinAdministratorsSid, FileSystemRights.FullControl);
         Allow(WellKnownSidType.BuiltinUsersSid, FileSystemRights.ReadAndExecute);
+        // An owner can always change permissions, so make sure that isn't whoever created the folder.
+        acl.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
         new DirectoryInfo(folder).SetAccessControl(acl);
     }
 

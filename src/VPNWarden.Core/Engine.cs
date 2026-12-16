@@ -9,6 +9,16 @@ public interface ITunnelController
     TunnelStats GetStats(string name);
     void Up(string name);
     void Down(string name);
+    void Add(string name, string config);
+    void Remove(string name);
+}
+
+public interface IWireGuardSetup
+{
+    string? InstalledVersion { get; }
+    /// <summary>Downloads and installs WireGuard if there is a newer version, and returns how it went.</summary>
+    /// <param name="exclusive">Runs the part that replaces files while nothing else is using WireGuard.</param>
+    string Install(Action<string> progress, Action<Action> exclusive);
 }
 
 public interface INetworkProbe { IReadOnlyList<NetworkInfo> GetNetworks(); }
@@ -22,22 +32,25 @@ public interface IKillSwitch
 
 public interface ISettingsStore { Settings Load(); void Save(Settings s); }
 
-/// <summary>Moves the VPN towards what <see cref="Policy"/> wants. Tick() runs on one thread; the rest is safe from any.</summary>
+/// <summary>Moves the VPN towards what <see cref="Policy"/> wants. Safe to use from any thread.</summary>
 public sealed class Engine(
-    ITunnelController tunnel, INetworkProbe probe, IKillSwitch killSwitch,
+    ITunnelController tunnel, IWireGuardSetup setup, INetworkProbe probe, IKillSwitch killSwitch,
     ISettingsStore store, TimeProvider clock, Action<string> log)
 {
     private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan SignInHold = TimeSpan.FromMinutes(2);
 
-    private readonly Lock _gate = new();
+    private readonly Lock _gate = new(); // guards the fields below, only ever held briefly
+    private readonly Lock _work = new(); // held while WireGuard is being used or changed; taken before _gate
     private readonly Queue<GuardEvent> _events = new();
     private readonly HealthTracker _health = new();
     private Settings _settings = store.Load();
     private DateTimeOffset? _pausedUntil;
     private Status _status = new();
+    private string? _setupProgress, _setupResult;
+    private bool _setupFailed;
 
-    // Only touched by Tick().
+    // Only touched while holding _work.
     private string? _managed;
     private string _networkKey = "";
     private int _failures;
@@ -52,7 +65,14 @@ public sealed class Engine(
 
     public Status Status
     {
-        get { lock (_gate) return _status with { Settings = _settings, PausedUntil = _pausedUntil, Events = [.. _events.Reverse()] }; }
+        get
+        {
+            lock (_gate) return _status with
+            {
+                Settings = _settings, PausedUntil = _pausedUntil, Events = [.. _events.Reverse()],
+                SetupProgress = _setupProgress, SetupResult = _setupResult, SetupFailed = _setupFailed
+            };
+        }
     }
 
     public void SetMode(GuardMode mode) => Update(s => s with { Mode = mode });
@@ -93,6 +113,67 @@ public sealed class Engine(
         Changed?.Invoke();
     }
 
+    /// <summary>Starts installing or updating WireGuard. Progress and the result show up in <see cref="Status"/>.</summary>
+    public void InstallWireGuard()
+    {
+        lock (_gate)
+        {
+            if (_setupProgress is not null) throw new InvalidOperationException("WireGuard is already being installed.");
+            _setupProgress = "Starting";
+            _setupResult = null;
+            _setupFailed = false;
+        }
+        Task.Run(() =>
+        {
+            string result;
+            var failed = false;
+            try
+            {
+                result = setup.Install(
+                    p => { lock (_gate) _setupProgress = p; },
+                    install => { lock (_work) install(); });
+            }
+            catch (Exception e)
+            {
+                failed = true;
+                result = $"WireGuard wasn't installed: {e.Message}";
+            }
+            Log(result);
+            lock (_gate) (_setupProgress, _setupResult, _setupFailed) = (null, result, failed);
+            Changed?.Invoke();
+        });
+    }
+
+    /// <summary>Stores a config in WireGuard and starts using it.</summary>
+    public void AddTunnel(string name, string config, bool replace)
+    {
+        if (!TunnelConfig.IsValidName(name)) throw new InvalidOperationException("WireGuard can't use that tunnel name.");
+        var clean = TunnelConfig.Clean(config, out var skipped);
+        lock (_work)
+        {
+            if (setup.InstalledVersion is null) throw new InvalidOperationException("Install WireGuard first.");
+            if (!replace && tunnel.List().Contains(name, StringComparer.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"There's already a tunnel called {name}.");
+            if (tunnel.GetState(name) != TunnelState.Down) tunnel.Down(name);
+            tunnel.Add(name, clean);
+            ClearFailures();
+            Log($"Added tunnel {name}" + (skipped ? ", without the commands in its config" : ""));
+            Update(s => s with { TunnelName = name });
+        }
+    }
+
+    public void RemoveTunnel(string name)
+    {
+        lock (_work)
+        {
+            if (!tunnel.List().Contains(name)) throw new InvalidOperationException("WireGuard has no tunnel with that name.");
+            if (tunnel.GetState(name) != TunnelState.Down) tunnel.Down(name);
+            tunnel.Remove(name);
+            Log($"Removed tunnel {name}");
+            Update(s => s.TunnelName == name ? s with { TunnelName = null } : s);
+        }
+    }
+
     private void Update(Func<Settings, Settings> change)
     {
         lock (_gate)
@@ -105,6 +186,11 @@ public sealed class Engine(
     }
 
     public void Tick()
+    {
+        lock (_work) TickCore();
+    }
+
+    private void TickCore()
     {
         var now = clock.GetUtcNow();
         Settings s;
@@ -119,11 +205,13 @@ public sealed class Engine(
         IReadOnlyList<NetworkInfo> networks = [];
         IReadOnlyList<string> tunnels = [];
         TunnelStats stats = default;
+        string? version = null;
         Phase phase;
         var detail = "";
         try
         {
             networks = probe.GetNetworks();
+            version = setup.InstalledVersion;
             tunnels = tunnel.List();
 
             if (s.TunnelName is null && PickTunnel(tunnels) is { } pick)
@@ -145,7 +233,7 @@ public sealed class Engine(
             {
                 // Never block traffic for a tunnel that can't come up.
                 Guard(false, null);
-                phase = s.Mode == GuardMode.Off ? Phase.Off : Phase.NoTunnel; // say so at home, not once you've left
+                phase = s.Mode == GuardMode.Off ? Phase.Off : version is null ? Phase.NoWireGuard : Phase.NoTunnel; // say so at home, not once you've left
             }
             else
             {
@@ -183,7 +271,7 @@ public sealed class Engine(
             {
                 Phase = phase, Detail = detail, Networks = networks, Tunnels = tunnels,
                 LastHandshake = stats.LastHandshake, BytesReceived = stats.Received, BytesSent = stats.Sent,
-                KillSwitchActive = _armed
+                KillSwitchActive = _armed, WireGuardVersion = version
             };
     }
 
@@ -296,6 +384,7 @@ public sealed class Engine(
             Phase.Paused => "Paused",
             Phase.Off => "Turned off",
             Phase.Offline => "No network",
+            Phase.NoWireGuard => "WireGuard isn't installed yet",
             Phase.NoTunnel => "No WireGuard tunnel selected",
             _ => phase.ToString()
         };

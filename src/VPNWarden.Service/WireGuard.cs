@@ -15,13 +15,13 @@ internal sealed class WireGuard : ITunnelController
 
     private static string ServiceName(string tunnel) => "WireGuardTunnel$" + tunnel;
 
-    public IReadOnlyList<string> List()
-    {
-        if (!File.Exists(Exe)) throw new InvalidOperationException("WireGuard isn't installed.");
-        return Directory.Exists(Configs)
-            ? [.. Directory.EnumerateFiles(Configs, "*" + Extension).Select(f => Path.GetFileName(f)[..^Extension.Length]).Order()]
-            : [];
-    }
+    public IReadOnlyList<string> List() => File.Exists(Exe) && Directory.Exists(Configs)
+        ? [.. Directory.EnumerateFiles(Configs, "*" + Extension).Select(f => Path.GetFileName(f)[..^Extension.Length]).Order()]
+        : [];
+
+    public void Add(string name, string config) => TunnelStore.Save(Configs, Path.Combine(Configs, name + Extension), name, config);
+
+    public void Remove(string name) => File.Delete(Path.Combine(Configs, name + Extension));
 
     public TunnelState GetState(string name) => ServiceControl.Query(ServiceName(name)) switch
     {

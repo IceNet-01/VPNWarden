@@ -38,7 +38,7 @@ public static partial class NetworkName
 public enum Phase
 {
     Starting, Protected, Connecting, Reconnecting, WaitingForSignIn,
-    Trusted, Paused, Off, Offline, NoTunnel, Error
+    Trusted, Paused, Off, Offline, NoWireGuard, NoTunnel, Error
 }
 
 public sealed record GuardEvent(DateTimeOffset Time, string Message);
@@ -55,5 +55,12 @@ public sealed record Status
     public long BytesReceived { get; init; }
     public long BytesSent { get; init; }
     public bool KillSwitchActive { get; init; }
+    /// <summary>The installed WireGuard version, or null if it isn't installed.</summary>
+    public string? WireGuardVersion { get; init; }
+    /// <summary>What the WireGuard install is doing, or null when it isn't running.</summary>
+    public string? SetupProgress { get; init; }
+    /// <summary>How the last WireGuard install ended.</summary>
+    public string? SetupResult { get; init; }
+    public bool SetupFailed { get; init; }
     public IReadOnlyList<GuardEvent> Events { get; init; } = [];
 }

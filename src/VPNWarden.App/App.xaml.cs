@@ -25,8 +25,13 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        _show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\VPNWarden.Show");
-        _single = new Mutex(true, @"Local\VPNWarden.App", out var first);
+        if (e.Args is [AdminTask.Argument, .. var task])
+        {
+            RunAdminTask(task);
+            return;
+        }
+        _show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\" + Ipc.Id + ".Show");
+        _single = new Mutex(true, @"Local\" + Ipc.Id + ".App", out var first);
         if (!first)
         {
             _show.Set();
@@ -42,6 +47,8 @@ public partial class App : Application
         _ = SendAsync(new(Command.Status));
         if (!e.Args.Contains("--tray")) ShowWindow();
     }
+
+    private async void RunAdminTask(string[] task) => Shutdown(await AdminTask.RunAsync(task));
 
     protected override void OnExit(ExitEventArgs e)
     {
